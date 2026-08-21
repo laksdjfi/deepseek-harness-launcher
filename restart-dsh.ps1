@@ -1,0 +1,152 @@
+<#
+ ================================================================================
+ restart-dsh.ps1 - detached restart helper for DeepSeek Harness Web GUI
+ ================================================================================
+ 1. wait DelaySec (default 30s) so the caller's message is delivered first
+ 2. find the PID listening on the target port via netstat and kill it with
+    taskkill /T /F  (Get-NetTCPConnection can return empty under sandboxes)
+ 3. start a new instance the same way start-dsh.ps1 does:
+    node <dsh lib/bin.js> web --port <Port>  (hidden window, logs redirected)
+ 4. poll until the port is ready (max 120s), then run an HTTP probe
+ 5. write progress into a status file (default: restart-status.txt next to
+    this script)
+
+ SAFETY: requires -ReallyRun; without it the script only records a dry-run.
+ NOTE:   this file is pure ASCII on purpose, so Windows PowerShell 5.1 parses
+         it regardless of the system ANSI codepage. It contains no machine- or
+         user-specific paths - node/dsh are resolved from PATH at runtime.
+ ================================================================================
+#>
+param(
+    [switch]$ReallyRun,
+    [int]$Port = 3080,
+    [int]$DelaySec = 30,
+    [string]$StatusPath = ''
+)
+
+$ErrorActionPreference = 'Continue'
+if (-not $StatusPath) { $StatusPath = Join-Path $PSScriptRoot 'restart-status.txt' }
+
+function Log([string]$msg) {
+    $line = '[' + (Get-Date -Format 'HH:mm:ss') + '] ' + $msg
+    Add-Content -Path $StatusPath -Value $line -Encoding utf8
+}
+
+New-Item -ItemType Directory -Force -Path (Split-Path $StatusPath -Parent) | Out-Null
+
+if (-not $ReallyRun) {
+    Set-Content -Path $StatusPath -Value ('=== DRY RUN, no action taken === ' + (Get-Date -Format o)) -Encoding utf8
+    exit 0
+}
+
+Set-Content -Path $StatusPath -Value ('=== dsh web restart helper started ' + (Get-Date -Format o) + ' ===') -Encoding utf8
+Log ('waiting ' + $DelaySec + 's before killing (caller message delivery window)')
+Start-Sleep -Seconds $DelaySec
+Log 'phase 1: killing old instances'
+
+# 1) find the listener PID via netstat (Get-NetTCPConnection is unreliable in sandboxes)
+function Get-ListenerPid([int]$port) {
+    $lines = netstat -ano | Select-String (':' + $port + '\s') | Select-String 'LISTENING'
+    $pids = @()
+    foreach ($ln in $lines) {
+        $parts = ($ln.ToString() -split '\s+') | Where-Object { $_ }
+        if ($parts.Count -ge 5) { $pids += [int]$parts[$parts.Count - 1] }
+    }
+    return ($pids | Select-Object -Unique)
+}
+
+$listenerPids = @(Get-ListenerPid $Port)
+if ($listenerPids.Count -eq 0) {
+    Log ('no listener found on port ' + $Port + ' - nothing to kill')
+}
+foreach ($pidToKill in $listenerPids) {
+    Log ('killing listener PID ' + $pidToKill + ' (tree)')
+    & taskkill.exe /PID $pidToKill /T /F 2>&1 | Out-Null
+}
+Start-Sleep -Seconds 3
+
+# 2) race guard: make sure nothing still holds the port
+$still = @(Get-ListenerPid $Port)
+if ($still.Count -gt 0) {
+    foreach ($pidToKill in $still) {
+        Log ('race guard: killing remaining listener PID ' + $pidToKill)
+        & taskkill.exe /PID $pidToKill /T /F 2>&1 | Out-Null
+    }
+    Start-Sleep -Seconds 2
+}
+$still2 = @(Get-ListenerPid $Port)
+if ($still2.Count -gt 0) { Log ('WARN: port ' + $Port + ' still held by PID(s) ' + ($still2 -join ',')) }
+else                     { Log ('port ' + $Port + ' released') }
+
+# 3) resolve node and the dsh entry from PATH (same logic as start-dsh.ps1)
+$node = (Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if (-not $node) { $node = 'node.exe' }
+
+$binJs = $null
+$dshCmd = Get-Command dsh -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($dshCmd -and $dshCmd.Source) {
+    $shimDir   = Split-Path $dshCmd.Source -Parent
+    $candidate = Join-Path $shimDir '..\@deepseek-ai\dsh\lib\bin.js'
+    if (Test-Path $candidate) { $binJs = (Resolve-Path $candidate).Path }
+}
+
+$logDir = Join-Path $env:USERPROFILE '.dsh\launcher-logs'
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$stdout = Join-Path $logDir 'web.stdout.log'
+$stderr = Join-Path $logDir 'web.stderr.log'
+
+$started = $false
+if ($binJs) {
+    $argLine = '"' + $binJs + '" web --port ' + $Port
+    try {
+        $p = Start-Process -FilePath $node -ArgumentList $argLine -WindowStyle Hidden `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -ErrorAction Stop
+        Log ('new server started PID ' + $p.Id)
+        $started = $true
+    }
+    catch { Log ('START FAILED: ' + $_.Exception.Message) }
+}
+if (-not $started) {
+    # fallback: npx pulls the latest dsh
+    $npx = (Get-Command npx.cmd -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not $npx) { $npx = 'npx.cmd' }
+    try {
+        $p = Start-Process -FilePath $npx -ArgumentList ('-y @deepseek-ai/dsh web --port ' + $Port) -WindowStyle Hidden `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -ErrorAction Stop
+        Log ('new server started via npx PID ' + $p.Id)
+        $started = $true
+    }
+    catch { Log ('NPX FALLBACK FAILED: ' + $_.Exception.Message) }
+}
+if (-not $started) { exit 1 }
+
+# 4) poll for readiness (max 120s) via netstat + TCP probe
+$deadline = (Get-Date).AddSeconds(120)
+$ok = $false
+while ((Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 500
+    $listenerNow = @(Get-ListenerPid $Port)
+    if ($listenerNow.Count -gt 0) {
+        try {
+            $client = New-Object System.Net.Sockets.TcpClient
+            $iar    = $client.BeginConnect('127.0.0.1', $Port, $null, $null)
+            $ready  = $iar.AsyncWaitHandle.WaitOne(500, $false)
+            if ($ready) { $client.EndConnect($iar); $client.Close(); $ok = $true; break }
+            $client.Close()
+        }
+        catch {}
+    }
+}
+if ($ok) {
+    $listener2 = @(Get-ListenerPid $Port)
+    Log ('READY: port ' + $Port + ' now held by PID(s) ' + ($listener2 -join ','))
+    try {
+        $resp = Invoke-WebRequest -Uri ('http://127.0.0.1:' + $Port) -UseBasicParsing -TimeoutSec 15
+        Log ('HTTP probe: status ' + $resp.StatusCode + ', content length ' + $resp.Content.Length)
+    }
+    catch { Log ('HTTP probe failed: ' + $_.Exception.Message) }
+}
+else {
+    Log ('TIMEOUT: port ' + $Port + ' not listening within 120s')
+}
+Log 'helper finished'
