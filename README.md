@@ -1,14 +1,39 @@
 # DeepSeek Harness 桌面启动器
 
-一键在后台启动 [DeepSeek Harness](https://github.com/deepseek-ai) Web GUI（默认 `http://127.0.0.1:3080`）并自动打开浏览器。双击即用，无窗口闪烁；已运行时不会重复启动。
+一键在后台启动 [DeepSeek Harness](https://github.com/deepseek-ai) Web GUI（默认 `http://127.0.0.1:3080`），就绪后自动用 **Google Chrome** 打开（找不到 Chrome 时回退系统默认浏览器）。双击即用，无窗口闪烁；已运行时不会重复启动。
 
 ## 文件说明
 
 | 文件 | 作用 |
 | --- | --- |
 | `start-dsh.ps1` | 启动主逻辑（检测已运行 → 隐藏后台启动 → 等待就绪 → 打开浏览器） |
+| `restart-dsh.ps1` | 分离式重启助手（杀旧实例 → 用相同命令启动新实例 → 轮询就绪） |
 | `启动 DeepSeek Harness.vbs` | 零窗口闪烁的启动入口（调用同目录下的 `start-dsh.ps1`） |
 | `README.md` | 本说明 |
+
+## 重启脚本（restart-dsh.ps1）
+
+当 Web GUI 的插件（如 dshmarket）需要重新编译进 profile 时才生效时，需要重启服务进程。
+`restart-dsh.ps1` 以**分离进程**方式完成重启，即使调用它的会话随旧进程一起中断，重启也会自动完成：
+
+```powershell
+# 分离后台启动（30 秒后杀旧实例并启动新实例）
+Start-Process powershell.exe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','"<本脚本完整路径>"','-ReallyRun') -WindowStyle Hidden
+
+# 参数
+#   -ReallyRun   必须显式传入才会真正执行；否则只写一条 dry-run 记录后退出
+#   -Port        目标端口，默认 3080
+#   -DelaySec    杀进程前的等待秒数，默认 30（留出消息投递窗口）
+#   -StatusPath  状态文件路径，默认写到脚本同目录 restart-status.txt
+```
+
+要点：
+
+- 通过 `netstat` 解析定位端口监听者（`Get-NetTCPConnection` 在部分沙箱环境下返回空），
+  用 `taskkill /PID <pid> /T /F` 连子进程一起结束，并带竞态兜底重查。
+- `node` 与 `dsh` 的入口均从 PATH 动态解析（与 `start-dsh.ps1` 相同逻辑），
+  找不到 `dsh` 时自动回退 `npx -y @deepseek-ai/dsh web`，**不包含任何机器或个人路径**。
+- 日志重定向到 `%USERPROFILE%\.dsh\launcher-logs\`，与启动器共用。
 
 ## 使用
 
@@ -41,7 +66,8 @@ powershell -ExecutionPolicy Bypass -File .\start-dsh.ps1
 2. 没有则通过 `node <@deepseek-ai/dsh 包>/lib/bin.js web --port 3080` 以隐藏窗口在后台
    启动（从 PATH 中的 `dsh` 解析出真实入口，不依赖 npx 缓存里的版本化路径；
    找不到 `dsh` 时自动回退 `npx -y @deepseek-ai/dsh web`）。
-3. 轮询等待端口就绪（最多 120 秒）→ 自动打开默认浏览器。
+3. 轮询等待端口就绪（最多 120 秒）→ 自动用 **Google Chrome** 打开
+   （找不到 Chrome 时回退系统默认浏览器）。
 4. 超时 → 弹出提示窗口并给出日志位置。
 
 ## 日志
