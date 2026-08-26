@@ -8,9 +8,11 @@
 
  行为：
    1. 若 127.0.0.1:3080 已有实例在运行 → 只打开浏览器，退出
-   2. 否则以隐藏窗口在后台启动 `dsh web`（node 直接运行，不依赖脆弱的
-      npx 缓存路径；找不到 dsh 时自动回退到 `npx -y @deepseek-ai/dsh web`）
-   3. 轮询等待端口就绪（最多 120 秒）→ 自动打开默认浏览器
+   2. 否则以隐藏窗口在后台启动 `dsh web --no-open`（node 直接运行，不依赖脆弱的
+      npx 缓存路径；找不到 dsh 时自动回退到 `npx -y @deepseek-ai/dsh web --no-open`；
+      --no-open 让服务端不再自己开默认浏览器，避免与第 3 步重复打开）
+   3. 轮询等待端口就绪（最多 120 秒）→ 自动用 Google Chrome 打开
+      （找不到 Chrome 时回退系统默认浏览器）
    4. 超时 → 弹出提示窗口，告知日志位置
 
  日志：%USERPROFILE%\.dsh\launcher-logs\web.stdout.log / web.stderr.log
@@ -53,9 +55,28 @@ function Test-PortListening([int]$p) {
     }
 }
 
+# 定位 Google Chrome（注册表 App Paths → 常见安装位置）
+function Get-ChromePath {
+    $candidates = @(
+        (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe' -ErrorAction SilentlyContinue).'(default)',
+        (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe' -ErrorAction SilentlyContinue).'(default)',
+        (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe')
+    )
+    return $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+}
+
+# 用 Google Chrome 打开（找不到 Chrome 时回退系统默认浏览器）
 function Open-Browser([string]$u) {
     if ($SkipBrowser) { return }
-    Start-Process $u
+    $chrome = Get-ChromePath
+    if ($chrome) {
+        Start-Process -FilePath $chrome -ArgumentList $u
+    }
+    else {
+        Start-Process $u
+    }
 }
 
 # 1) 端口已占用 → 说明实例已在运行，直接打开浏览器
@@ -97,14 +118,14 @@ function Start-DshHidden([string]$exe, [string]$argsLine) {
 $started = $false
 if ($binJs) {
     # 隐藏窗口、脱离本脚本独立运行；输出重定向到日志文件
-    $argLine = '"' + $binJs + '" web --port ' + $Port
+    $argLine = '"' + $binJs + '" web --port ' + $Port + ' --no-open'
     $started = Start-DshHidden $node $argLine
 }
 else {
     # 兜底：npx 自动拉取最新版
     $npx = (Get-Command npx.cmd -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     if (-not $npx) { $npx = 'npx.cmd' }
-    $started = Start-DshHidden $npx ('-y @deepseek-ai/dsh web --port ' + $Port)
+    $started = Start-DshHidden $npx ('-y @deepseek-ai/dsh web --port ' + $Port + ' --no-open')
 }
 
 if (-not $started) {
