@@ -5,7 +5,9 @@
  1. wait DelaySec (default 30s) so the caller's message is delivered first
  2. find the PID listening on the target port via netstat and kill it with
     taskkill /T /F  (Get-NetTCPConnection can return empty under sandboxes)
- 3. start a new instance the same way start-dsh.ps1 does:
+ 3. start a new instance the same way start-dsh.ps1 does (engine auto-follow:
+    query the latest @deepseek-ai/dsh; start via npx with the exact latest
+    version unless the PATH dsh already is that version):
     node <dsh lib/bin.js> web --port <Port> --no-open  (hidden window, logs
     redirected; --no-open keeps the server from opening the default browser)
  4. poll until the port is ready (max 120s), then run an HTTP probe
@@ -79,16 +81,69 @@ $still2 = @(Get-ListenerPid $Port)
 if ($still2.Count -gt 0) { Log ('WARN: port ' + $Port + ' still held by PID(s) ' + ($still2 -join ',')) }
 else                     { Log ('port ' + $Port + ' released') }
 
-# 3) resolve node and the dsh entry from PATH (same logic as start-dsh.ps1)
+# 3) resolve node and the local (PATH) dsh entry - same logic as start-dsh.ps1
 $node = (Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 if (-not $node) { $node = 'node.exe' }
 
 $binJs = $null
+$localDshVersion = ''
 $dshCmd = Get-Command dsh -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($dshCmd -and $dshCmd.Source) {
     $shimDir   = Split-Path $dshCmd.Source -Parent
-    $candidate = Join-Path $shimDir '..\@deepseek-ai\dsh\lib\bin.js'
-    if (Test-Path $candidate) { $binJs = (Resolve-Path $candidate).Path }
+    $dshDir    = Join-Path $shimDir '..\@deepseek-ai\dsh'
+    $candidate = Join-Path $dshDir 'lib\bin.js'
+    if (Test-Path $candidate) {
+        $binJs = (Resolve-Path $candidate).Path
+        $pkgPath = Join-Path $dshDir 'package.json'
+        if (Test-Path $pkgPath) {
+            try { $localDshVersion = ((Get-Content $pkgPath -Raw | ConvertFrom-Json).version -as [string]) } catch { }
+        }
+    }
+}
+
+# 4) engine auto-follow (keep in sync with start-dsh.ps1): query the official
+#    latest once (default registry, then npmmirror fallback), then prefer npx
+#    with the exact latest version so the npx cache refreshes on each update.
+#    Offline: fall back to the local/PATH engine as before.
+function Get-DshLatestVersion {
+    $npm = (Get-Command npm.cmd -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not $npm) { $npm = 'npm.cmd' }
+    $baseArgs = @('view', '@deepseek-ai/dsh', 'version',
+        '--fetch-timeout=8000', '--fetch-retries=0', '--no-audit', '--no-fund', '--loglevel=error')
+    foreach ($extra in @(@(), @('--registry=https://registry.npmmirror.com'))) {
+        try {
+            $out = & $npm @baseArgs @extra 2>$null
+            if ($LASTEXITCODE -ne 0) { continue }
+            $ver = (($out | Select-Object -Last 1) -as [string]).Trim()
+            if ($ver -match '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+                return [pscustomobject]@{
+                    Version  = $ver
+                    Registry = if ($extra.Count -gt 0) { 'npmmirror' } else { 'default' }
+                }
+            }
+        }
+        catch { }
+    }
+    return $null
+}
+
+$latestInfo = Get-DshLatestVersion
+$useNpx = $false
+$dshSpec = '@deepseek-ai/dsh'
+if ($latestInfo) {
+    Log ('engine: latest @deepseek-ai/dsh = ' + $latestInfo.Version + ' (source: ' + $latestInfo.Registry + ')')
+    if ($binJs -and $localDshVersion -eq $latestInfo.Version) {
+        $useNpx = $false
+    }
+    else {
+        $useNpx = $true
+        $dshSpec = '@deepseek-ai/dsh@' + $latestInfo.Version
+        if ($binJs) { Log ('PATH dsh is ' + $localDshVersion + ' (not latest ' + $latestInfo.Version + '); using npx ' + $dshSpec) }
+    }
+}
+else {
+    Log 'engine: cannot reach registry (default + npmmirror failed); falling back to local/PATH engine'
+    $useNpx = (-not $binJs)
 }
 
 $logDir = Join-Path $env:USERPROFILE '.dsh\launcher-logs'
@@ -97,22 +152,23 @@ $stdout = Join-Path $logDir 'web.stdout.log'
 $stderr = Join-Path $logDir 'web.stderr.log'
 
 $started = $false
-if ($binJs) {
+if (-not $useNpx) {
     $argLine = '"' + $binJs + '" web --port ' + $Port + ' --no-open'
     try {
         $p = Start-Process -FilePath $node -ArgumentList $argLine -WindowStyle Hidden `
             -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -ErrorAction Stop
-        Log ('new server started PID ' + $p.Id)
+        Log ('new server started (local engine v' + $localDshVersion + ') PID ' + $p.Id)
         $started = $true
     }
     catch { Log ('START FAILED: ' + $_.Exception.Message) }
 }
 if (-not $started) {
-    # fallback: npx pulls the latest dsh
+    # npx with an exact version spec (bare when offline) - cache auto-updates on new releases
     $npx = (Get-Command npx.cmd -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     if (-not $npx) { $npx = 'npx.cmd' }
+    if ($latestInfo -and $latestInfo.Registry -eq 'npmmirror') { $env:npm_config_registry = 'https://registry.npmmirror.com' }
     try {
-        $p = Start-Process -FilePath $npx -ArgumentList ('-y @deepseek-ai/dsh web --port ' + $Port + ' --no-open') -WindowStyle Hidden `
+        $p = Start-Process -FilePath $npx -ArgumentList ('-y ' + $dshSpec + ' web --port ' + $Port + ' --no-open') -WindowStyle Hidden `
             -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -ErrorAction Stop
         Log ('new server started via npx PID ' + $p.Id)
         $started = $true

@@ -1,0 +1,10 @@
+﻿=== dsh web restart helper started 2026-09-05T01:16:14.7161041+08:00 ===
+[01:16:14] waiting 12s before killing (caller message delivery window)
+[01:16:26] phase 1: killing old instances
+[01:16:26] killing listener PID 31180 (tree)
+[01:16:30] port 3080 released
+[01:16:32] engine: latest @deepseek-ai/dsh = 0.1.2-rc.1 (source: default)
+[01:16:32] new server started via npx PID 35592
+[01:16:35] READY: port 3080 now held by PID(s) 22728
+[01:16:36] HTTP probe failed: 远程服务器返回错误: (404) 未找到。
+[01:16:36] helper finished

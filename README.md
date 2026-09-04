@@ -6,10 +6,31 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| `start-dsh.ps1` | 启动主逻辑（检测已运行 → 隐藏后台启动 → 等待就绪 → 打开浏览器） |
-| `restart-dsh.ps1` | 分离式重启助手（杀旧实例 → 用相同命令启动新实例 → 轮询就绪） |
+| `start-dsh.ps1` | 启动主逻辑（检测已运行 → 引擎版本自动跟进 → 隐藏后台启动 → 等待就绪 → 打开浏览器） |
+| `restart-dsh.ps1` | 分离式重启助手（杀旧实例 → 引擎版本自动跟进 → 用相同命令启动新实例 → 轮询就绪） |
 | `启动 DeepSeek Harness.vbs` | 零窗口闪烁的启动入口（调用同目录下的 `start-dsh.ps1`） |
 | `README.md` | 本说明 |
+
+## 自动跟进引擎版本（升级特性）
+
+启动器启动的引擎是 `@deepseek-ai/dsh`（DeepSeek Harness 本体）。每次冷启动 /
+重启前，启动器会自动：
+
+1. 用 `npm view @deepseek-ai/dsh version` 查询官方**最新版**（默认源失败自动回退
+   npmmirror 镜像；`-SkipEngineCheck` 可跳过联网检查）。
+2. 本机 `dsh`（PATH 全局安装）已是最新版 → 直接用 `node` 运行（快）；
+   发现新版或本机没有 `dsh` → 用 `npx -y @deepseek-ai/dsh@<最新版> web` 启动，
+   首次自动下载并写入 npx 缓存，之后命中缓存。官方发布新版本后，
+   **下次启动即自动跟进**，无需手动升级。
+3. 离线 / 无法连接 registry → 不中断启动，沿用本机引擎，并把原因写入日志。
+
+调试用 `-DryRun`：只打印本次将使用的引擎与启动命令，不真正启动：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\start-dsh.ps1 -DryRun
+```
+
+版本决策另追加记录到 `%USERPROFILE%\.dsh\launcher-logs\launcher.log`。
 
 ## 重启脚本（restart-dsh.ps1）
 
@@ -71,14 +92,29 @@ powershell -ExecutionPolicy Bypass -File .\start-dsh.ps1
    （找不到 Chrome 时回退系统默认浏览器）。
 4. 超时 → 弹出提示窗口并给出日志位置。
 
+## 访问鉴权（token）说明
+
+新版 `dsh web` 每次启动会生成**随机访问 token**，完整访问地址形如
+`http://127.0.0.1:3080/?token=…`（服务启动时打印在 `web.stdout.log`）；首次用该地址
+打开后浏览器会种下 cookie，之后裸地址 `http://127.0.0.1:3080` 也能进。
+
+- 启动器现在会**解析 `web.stdout.log` 里打印的带 token 地址**再打开浏览器
+  （找不到时才退回裸地址并记入 `launcher.log`），因此**由本启动器启动/重启的实例
+  不会再出现 “authentication required”**。
+- 若浏览器仍提示 `dsh web authentication required`：说明当前 3080 上的实例不是由本
+  启动器启动的（例如从其它终端手工启动），其 token 不在日志里。请打开启动该实例的
+  终端里 `dsh web: http://127.0.0.1:3080/?token=…` 那行完整地址一次（种下 cookie）；
+  或重启一次服务（见下文 `restart-dsh.ps1` / 杀掉 `node.exe` 后再双击启动器）。
+
 ## 日志
 
 启动过程输出保存在：
 
 - `%USERPROFILE%\.dsh\launcher-logs\web.stdout.log`
 - `%USERPROFILE%\.dsh\launcher-logs\web.stderr.log`
+- `%USERPROFILE%\.dsh\launcher-logs\launcher.log`（启动器的引擎版本决策，追加写）
 
-每次启动会覆盖旧日志。
+`web.*.log` 为服务进程输出，每次启动覆盖；`launcher.log` 由启动器自身追加。
 
 ## 注意事项
 
