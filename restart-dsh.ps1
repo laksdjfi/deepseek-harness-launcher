@@ -5,9 +5,10 @@
  1. wait DelaySec (default 30s) so the caller's message is delivered first
  2. find the PID listening on the target port via netstat and kill it with
     taskkill /T /F  (Get-NetTCPConnection can return empty under sandboxes)
- 3. start a new instance the same way start-dsh.ps1 does (engine auto-follow:
-    query the latest @deepseek-ai/dsh; start via npx with the exact latest
-    version unless the PATH dsh already is that version):
+ 3. start a new instance the same way start-dsh.ps1 does (engine policy: query
+    the latest @deepseek-ai/dsh only to CHECK it - this helper never updates
+    silently and never prompts; it keeps the "original" engine = the PATH dsh,
+    else the version recorded in engine.version, else whatever npx resolves):
     node <dsh lib/bin.js> web --port <Port> --no-open  (hidden window, logs
     redirected; --no-open keeps the server from opening the default browser)
  4. poll until the port is ready (max 120s), then run an HTTP probe
@@ -101,10 +102,11 @@ if ($dshCmd -and $dshCmd.Source) {
     }
 }
 
-# 4) engine auto-follow (keep in sync with start-dsh.ps1): query the official
-#    latest once (default registry, then npmmirror fallback), then prefer npx
-#    with the exact latest version so the npx cache refreshes on each update.
-#    Offline: fall back to the local/PATH engine as before.
+# 4) engine policy (keep in sync with start-dsh.ps1): query the official
+#    latest once (default registry, then npmmirror fallback) only to CHECK it.
+#    This helper NEVER updates silently: a restart keeps the "original"
+#    engine - the PATH dsh if present, else the version recorded in
+#    engine.version (written by start-dsh.ps1), else whatever npx resolves.
 function Get-DshLatestVersion {
     $npm = (Get-Command npm.cmd -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     if (-not $npm) { $npm = 'npm.cmd' }
@@ -127,24 +129,46 @@ function Get-DshLatestVersion {
     return $null
 }
 
+$EngineStateFile = Join-Path $PSScriptRoot 'engine.version'
+function Read-EngineState {
+    try { if (Test-Path $EngineStateFile) { return (Get-Content $EngineStateFile -Raw -ErrorAction Stop).Trim() } } catch { }
+    return ''
+}
+function Write-EngineState([string]$version) {
+    if ($version -eq '') { return }
+    try { Set-Content -Path $EngineStateFile -Value $version -Encoding ascii -ErrorAction Stop } catch { }
+}
+
 $latestInfo = Get-DshLatestVersion
+$originalVersion = $localDshVersion
+if (-not $originalVersion) { $originalVersion = Read-EngineState }
 $useNpx = $false
 $dshSpec = '@deepseek-ai/dsh'
 if ($latestInfo) {
     Log ('engine: latest @deepseek-ai/dsh = ' + $latestInfo.Version + ' (source: ' + $latestInfo.Registry + ')')
-    if ($binJs -and $localDshVersion -eq $latestInfo.Version) {
-        $useNpx = $false
-    }
-    else {
-        $useNpx = $true
-        $dshSpec = '@deepseek-ai/dsh@' + $latestInfo.Version
-        if ($binJs) { Log ('PATH dsh is ' + $localDshVersion + ' (not latest ' + $latestInfo.Version + '); using npx ' + $dshSpec) }
+    if ($originalVersion -and $originalVersion -ne $latestInfo.Version) {
+        Log ('newer version ' + $latestInfo.Version + ' available; restart keeps original ' + $originalVersion + ' (no silent update)')
     }
 }
 else {
-    Log 'engine: cannot reach registry (default + npmmirror failed); falling back to local/PATH engine'
-    $useNpx = (-not $binJs)
+    Log 'engine: cannot reach registry (default + npmmirror failed); keeping original engine'
 }
+# original selection: PATH dsh first, else recorded version pinned via npx,
+# else npx default (first-run scenario)
+if ($binJs) {
+    $useNpx = $false
+}
+elseif ($originalVersion) {
+    $useNpx = $true
+    $dshSpec = '@deepseek-ai/dsh@' + $originalVersion
+}
+else {
+    $useNpx = $true
+}
+# record the version that will actually run, for the next "original"
+$launchV = ''
+if ($useNpx) { if ($dshSpec -match '@([^@/]+)$') { $launchV = $Matches[1] } } else { $launchV = $localDshVersion }
+if ($launchV) { Write-EngineState $launchV }
 
 $logDir = Join-Path $env:USERPROFILE '.dsh\launcher-logs'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null

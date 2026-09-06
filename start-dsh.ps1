@@ -7,19 +7,18 @@
    - 命令行调试：powershell -ExecutionPolicy Bypass -File start-dsh.ps1
 
  行为：
-   1. 若 127.0.0.1:3080 已有实例在运行 → 只打开浏览器，退出
-   2. 引擎自动跟进（升级）：启动前用 `npm view` 查询官方最新版 @deepseek-ai/dsh；
-      默认源失败自动回退 npmmirror 镜像；仍失败则沿用本地引擎并记入 launcher.log
-   3. 启动引擎：PATH 上的全局 dsh 已是最新版 → 直接用 node 运行（快）；否则用
-      `npx -y @deepseek-ai/dsh@<最新版> web --no-open` 启动（首次自动下载并写入
-      npx 缓存，之后命中缓存）。找不到全局 dsh 时同样走 npx。
-      `--no-open` 让服务端不再自己开默认浏览器，避免与第 4 步重复打开
-   4. 以隐藏窗口在后台启动，轮询等待端口就绪（最多 120 秒）→ 自动用 Google Chrome
-      打开（找不到 Chrome 时回退系统默认浏览器）
+   1. 若 127.0.0.1:3080 已有实例在运行 → 直接打开浏览器，退出
+   2. 引擎版本检查（升级 v2）：启动前用 `npm view` 查询官方最新版 @deepseek-ai/dsh；
+      默认源失败自动回退 npmmirror 镜像；仍失败则沿用原版本并记入 launcher.log
+   3. 发现新版本 → 弹窗询问是否更新：点「是」→ 用 npx 启动最新版；点「否」→ 用
+      原版本启动（本机 dsh，或 engine.version 记录的版本，命中缓存、不会悄悄升级）
+   4. 以隐藏窗口在后台启动，轮询等待端口就绪（最多 120 秒）→ 解析 web.stdout.log 中
+      dsh web 打印的带 token 地址，用 Google Chrome 打开（找不到 Chrome 时回退系统
+      默认浏览器；`--no-open` 只在调试时使用）
    5. 超时 → 弹出提示窗口，告知日志位置
 
- 说明：-Port / -DshHome / -SkipBrowser / -SkipEngineCheck / -DryRun 参数仅供测试与
-       特殊情况使用，日常双击无需任何参数。
+ 说明：-Port / -DshHome / -SkipBrowser / -SkipEngineCheck / -DryRun / -UpdateMode
+       参数仅供测试与特殊情况使用，日常双击无需任何参数。
  日志：web.stdout.log / web.stderr.log 为服务进程输出（每次启动覆盖）；
        启动器自身的版本决策另追加到 launcher.log（不覆盖）。
 ================================================================================
@@ -32,7 +31,10 @@ param(
     # 跳过“启动前查询官方最新引擎版本”的联网检查（离线/测试用）
     [switch]$SkipEngineCheck,
     # 只打印本次将使用的引擎与启动命令，不真正启动（测试用）
-    [switch]$DryRun
+    [switch]$DryRun,
+    # 发现新版时的处理：ask=弹窗询问（默认）/ yes=直接更新 / no=用原版本
+    [ValidateSet('ask', 'yes', 'no')]
+    [string]$UpdateMode = 'ask'
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -50,6 +52,32 @@ $StderrLog = Join-Path $LogDir 'web.stderr.log'
 $LauncherLog = Join-Path $LogDir 'launcher.log'
 function Write-LauncherLog([string]$msg) {
     try { Add-Content -Path $LauncherLog -Value ('[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] ' + $msg) -Encoding utf8 } catch { }
+}
+
+# ===== 升级 v2：更新前询问 =====
+# 引擎“原版本”状态文件：记录最近一次实际使用的引擎版本。PATH 上没有全局 dsh 时，
+# 用它在 npx 里钉住原版本（命中缓存），避免“选择否”后仍被 npx 悄悄升到新版。
+$EngineStateFile = Join-Path $PSScriptRoot 'engine.version'
+function Read-EngineState {
+    try { if (Test-Path $EngineStateFile) { return (Get-Content $EngineStateFile -Raw -ErrorAction Stop).Trim() } } catch { }
+    return ''
+}
+function Write-EngineState([string]$version) {
+    if ($version -eq '') { return }
+    try { Set-Content -Path $EngineStateFile -Value $version -Encoding ascii -ErrorAction Stop } catch { }
+}
+# 弹窗询问是否更新到最新版（launcher 以隐藏窗口运行，必须用 GUI 对话框而非控制台）
+function Confirm-Update([string]$current, [string]$latest) {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop | Out-Null
+        $msg = "发现 DeepSeek Harness 新版本：$latest`n当前版本：$current`n`n是否更新到最新版后再启动？`n`n点击「是」：下载并启动 $latest；点击「否」：继续用当前版本 $current 启动。"
+        $answer = [System.Windows.Forms.MessageBox]::Show($msg, 'DeepSeek Harness 启动器', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+        return ($answer -eq [System.Windows.Forms.DialogResult]::Yes)
+    }
+    catch {
+        Write-LauncherLog ('update prompt unavailable (' + $_.Exception.Message + '); treated as NO (keep current)')
+        return $false
+    }
 }
 
 # ===== 升级：查询官方最新引擎版本（默认 registry 失败自动回退 npmmirror）=====
@@ -184,41 +212,72 @@ function Start-DshHidden([string]$exe, [string]$argsLine) {
     }
 }
 
-# 3) 引擎版本自动跟进（升级）：先查官方最新版（-SkipEngineCheck 跳过联网检查）
-$useNpx     = (-not $binJs)   # 默认沿用旧策略：有全局 dsh 直接跑，没有才走 npx
+# 3) 引擎版本决策（升级 v2）：发现新版 → 先询问；选“否”就用“原版本”启动
+$useNpx     = (-not $binJs)
 $engineNote = ''
 $dshSpec    = '@deepseek-ai/dsh'
 $latestInfo = $null
 if (-not $SkipEngineCheck) { $latestInfo = Get-DshLatestVersion }
 
+# “原版本”：PATH 上的全局 dsh 优先，否则取状态文件里上次使用的引擎版本
+$originalVersion = $localDshVersion
+if (-not $originalVersion) { $originalVersion = Read-EngineState }
+
+$chooseUpdate = $false
+$declined     = $false
 if ($latestInfo) {
     Write-LauncherLog ('engine: latest @deepseek-ai/dsh = ' + $latestInfo.Version + ' (source: ' + $latestInfo.Registry + ')')
-    if ($binJs -and $localDshVersion -eq $latestInfo.Version) {
-        # 全局引擎已是最新 → 直接用 node 运行（快、无 npx 开销）
-        $useNpx = $false
-    }
-    elseif ($binJs) {
-        # 全局 dsh 偏旧 → 改用 npx 以精确最新版启动（缓存自动更新），不悄悄跑旧版
-        $useNpx = $true
-        $dshSpec = '@deepseek-ai/dsh@' + $latestInfo.Version
-        $engineNote = 'PATH 上的全局 dsh 是 ' + $localDshVersion + '，非最新 ' + $latestInfo.Version + '；改用 npx 启动最新版'
-    }
-    else {
-        # 没有全局 dsh → 用 npx 以精确最新版启动
-        $useNpx = $true
-        $dshSpec = '@deepseek-ai/dsh@' + $latestInfo.Version
+    if ($originalVersion -and $originalVersion -ne $latestInfo.Version) {
+        # 有更新可升 → 询问用户（或按 -UpdateMode 直接定；-DryRun 不弹窗）
+        if ($UpdateMode -eq 'yes')          { $chooseUpdate = $true }
+        elseif ($UpdateMode -eq 'no')       { $declined = $true }
+        elseif ($DryRun)                    { $declined = $true }
+        else { if (Confirm-Update $originalVersion $latestInfo.Version) { $chooseUpdate = $true } else { $declined = $true } }
     }
 }
 else {
-    Write-LauncherLog 'engine: 无法连接 registry（默认源与 npmmirror 均失败），沿用本地/缓存引擎'
+    Write-LauncherLog 'engine: 无法连接 registry（默认源与 npmmirror 均失败），沿用原版本'
 }
+
+if ($chooseUpdate) {
+    $useNpx = $true
+    $dshSpec = '@deepseek-ai/dsh@' + $latestInfo.Version
+    $engineNote = '已选择更新：启动最新版 ' + $latestInfo.Version
+    Write-LauncherLog 'user chose UPDATE to latest'
+}
+else {
+    if ($declined) {
+        $engineNote = '已选择不更新，继续使用原版本 ' + $originalVersion
+        Write-LauncherLog ('user chose KEEP original version ' + $originalVersion)
+    }
+    if ($binJs) {
+        # 原版本 = PATH/本机安装的 dsh → 直接用 node 运行（快、不联网）
+        $useNpx = $false
+    }
+    elseif ($originalVersion) {
+        # 原版本 = 状态文件里的版本 → 用 npx 钉住该版本（命中缓存，不会悄悄升级）
+        $useNpx = $true
+        $dshSpec = '@deepseek-ai/dsh@' + $originalVersion
+    }
+    else {
+        # 从未记录过原版本（首次运行场景）→ npx 默认
+        $useNpx = $true
+        $dshSpec = '@deepseek-ai/dsh'
+    }
+}
+
+# 记录“本次实际将使用的引擎版本”，作为下次的“原版本”
+$launchVersion = ''
+if ($useNpx) { if ($dshSpec -match '@([^@/]+)$') { $launchVersion = $Matches[1] } }
+else         { $launchVersion = $localDshVersion }
+if ($launchVersion) { Write-EngineState $launchVersion }
 
 # 4) Dry-run：只打印决策，不真正启动（便于测试与排查）
 if ($DryRun) {
     Write-Host '[dry-run] target port :' $Port
     Write-Host '[dry-run] node        :' $node
-    if ($binJs) { Write-Host '[dry-run] local dsh   : v' $localDshVersion '(' $binJs ')' }
-    else        { Write-Host '[dry-run] local dsh   : (PATH 上没有 dsh)' }
+    if ($binJs) { Write-Host '[dry-run] original    : v' $localDshVersion '(PATH 全局 dsh)' }
+    else        { Write-Host '[dry-run] original    : v' $(if ($originalVersion) { $originalVersion + ' (状态文件)' } else { '(无记录)' }) }
     if ($latestInfo) { Write-Host '[dry-run] latest      :' $latestInfo.Version '(source:' $latestInfo.Registry ')' }
     else             { Write-Host '[dry-run] latest      : (未知，离线或联网检查失败)' }
     if ($useNpx) { Write-Host '[dry-run] launch via  : npx -y' $dshSpec 'web --port' $Port '--no-open' }

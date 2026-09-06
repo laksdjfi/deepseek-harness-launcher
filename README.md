@@ -6,31 +6,43 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| `start-dsh.ps1` | 启动主逻辑（检测已运行 → 引擎版本自动跟进 → 隐藏后台启动 → 等待就绪 → 打开浏览器） |
-| `restart-dsh.ps1` | 分离式重启助手（杀旧实例 → 引擎版本自动跟进 → 用相同命令启动新实例 → 轮询就绪） |
+| `start-dsh.ps1` | 启动主逻辑（检测已运行 → 引擎版本检查并**询问是否更新** → 隐藏后台启动 → 等待就绪 → 打开浏览器） |
+| `restart-dsh.ps1` | 分离式重启助手（杀旧实例 → 按“原版本”引擎启动新实例 → 轮询就绪；**不弹窗、不静默升级**） |
+| `restart-and-open.ps1` | 脱管“干净重启 + 打开带 token 浏览器”的一次性助手（供后台自动重启用） |
 | `启动 DeepSeek Harness.vbs` | 零窗口闪烁的启动入口（调用同目录下的 `start-dsh.ps1`） |
 | `README.md` | 本说明 |
+| `engine.version` | 引擎“原版本”状态文件（记录最近一次实际使用的版本，供“不更新”时钉住该版本） |
 
-## 自动跟进引擎版本（升级特性）
+## 引擎版本：更新前先询问
 
-启动器启动的引擎是 `@deepseek-ai/dsh`（DeepSeek Harness 本体）。每次冷启动 /
-重启前，启动器会自动：
+启动器启动的引擎是 `@deepseek-ai/dsh`（DeepSeek Harness 本体）。每次冷启动，
+启动器会：
 
 1. 用 `npm view @deepseek-ai/dsh version` 查询官方**最新版**（默认源失败自动回退
    npmmirror 镜像；`-SkipEngineCheck` 可跳过联网检查）。
-2. 本机 `dsh`（PATH 全局安装）已是最新版 → 直接用 `node` 运行（快）；
-   发现新版或本机没有 `dsh` → 用 `npx -y @deepseek-ai/dsh@<最新版> web` 启动，
-   首次自动下载并写入 npx 缓存，之后命中缓存。官方发布新版本后，
-   **下次启动即自动跟进**，无需手动升级。
-3. 离线 / 无法连接 registry → 不中断启动，沿用本机引擎，并把原因写入日志。
+2. 比较“原版本”（本机 PATH 上的 `dsh`，否则 `engine.version` 记录的版本）与最新版：
+   - **没有新版本 / 无法联网** → 直接用原版本启动，不弹窗；
+   - **发现新版本** → **弹窗询问**：“发现新版本 X，是否更新？”。
+     - 选**「是」** → 用 `npx -y @deepseek-ai/dsh@X web` 启动最新版，并写入 `engine.version`；
+     - 选**「否」** → 用**原版本**启动（本机 `dsh` 直接运行；本机没有则用
+       `npx` 钉住 `engine.version` 里的版本，命中缓存、不会悄悄升级）。
+3. 离线 / 无法连接 registry → 不中断启动，用原版本，并把原因写入日志。
 
-调试用 `-DryRun`：只打印本次将使用的引擎与启动命令，不真正启动：
+`restart-dsh.ps1` / `restart-and-open.ps1` 运行在后台，**不会弹窗、也不会静默升级**，
+重启时始终使用原版本（更新只能通过冷启动时的确认对话框进行）。
+
+调试 / 自动化参数：
 
 ```powershell
+# 只打印本次将使用的引擎与启动命令，不真正启动、不弹窗
 powershell -ExecutionPolicy Bypass -File .\start-dsh.ps1 -DryRun
+# 发现新版时直接更新（跳过询问）
+powershell -ExecutionPolicy Bypass -File .\start-dsh.ps1 -UpdateMode yes
+# 发现新版时一律不更新（跳过询问）
+powershell -ExecutionPolicy Bypass -File .\start-dsh.ps1 -UpdateMode no
 ```
 
-版本决策另追加记录到 `%USERPROFILE%\.dsh\launcher-logs\launcher.log`。
+版本决策（含每次询问结果）追加记录到 `%USERPROFILE%\.dsh\launcher-logs\launcher.log`。
 
 ## 重启脚本（restart-dsh.ps1）
 
